@@ -25,6 +25,13 @@ def names(batch):
     return [f"{batch}/{name}" for name in ["raw.mp4", "graph.json", "probe.json", "state.json", "history.json"]]
 
 
+def label(value):
+    # These names go into a remote shell command.
+    if not re.fullmatch(r"[a-z0-9_-]+(/[a-z0-9_-]+)*(\.[a-z0-9]+)?", value):
+        raise argparse.ArgumentTypeError(f"Unexpected name {value}")
+    return value
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -63,14 +70,15 @@ def download(options, listing, root, remote):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("batch", choices=KEYS + ["review", "bundles", "talk", "pauses"])
+    p.add_argument("batch", type=label, help="A shot, or review, bundles, talk or pauses")
     p.add_argument("output", type=Path)
+    p.add_argument("--files", nargs="+", type=label, help="Fetch these job files in place of the usual set")
     p.add_argument("--ssh", required=True, help="SSH host alias or user@address")
     p.add_argument("--options", default="", help="Trusted local SSH options")
     args = p.parse_args()
     if args.ssh.startswith("-"):
         p.error("Expected a host")
-    paths = names(args.batch)
+    paths = args.files or names(args.batch)
     cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", *shlex.split(args.options), args.ssh]
     remote = "/workspace/companion/job"
     manifest = subprocess.check_output(cmd + [f"cd {remote} && sha256sum " + " ".join(paths)], text=True)

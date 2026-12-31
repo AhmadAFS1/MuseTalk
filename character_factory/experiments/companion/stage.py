@@ -28,7 +28,11 @@ def stage(h3, assets, font, target):
     paths = [job/"inputs"/k for k in sorted(inputs)] + [job/"speech.wav"]
     (job/"sha256.txt").write_text("".join(
         f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(job)}\n" for f in paths))
-    for part in ["generate.py", "finish.sh", "queue.sh"]:
+    stage_code(h3, font, target)
+
+
+def stage_code(h3, font, target):
+    for part in ["generate.py", "finish.sh", "queue.sh", "takes.sh", "speak.sh"]:
         shutil.copyfile(HERE/part, target/part)
     for part in ["setup.sh", "download_parallel_remote.py", "overlap_transfer.sh",
                  "serve_remote.sh", "transfer-requirements.lock.txt"]:
@@ -40,7 +44,8 @@ def stage(h3, assets, font, target):
     muse.mkdir()
     shutil.copyfile(font, muse/"Jakarta-SemiBold.ttf")
     for part in ["check_tracks.py", "compare.py", "cuda-model-pins.json", "fetch.py", "parser.sh",
-                 "render.py", "pauses.py", "test_companion.py", "run_muse.sh", "setup_muse.sh", "track.py", "video.py"]:
+                 "render.py", "pauses.py", "test_companion.py", "run_muse.sh", "setup_muse.sh", "track.py", "video.py",
+                 "gestures.py"]:
         shutil.copyfile(HERE/part, muse/part)
     shutil.copyfile(REPO/"scripts/ios/pack_phone_bundle.py", muse/"pack_phone_bundle.py")
     for part in ["models/vae.py", "models/unet.py", "utils/audio_processor.py", "utils/blending.py",

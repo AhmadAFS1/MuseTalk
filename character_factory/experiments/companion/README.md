@@ -42,7 +42,30 @@ bash finish.sh > finish.log 2>&1
 
 The first script starts loopback-only ComfyUI, checks the pinned MiniMax FL2VA weights, and writes `setup.exit`. The H3 worker uses the existing graph builder and fetches the MP4 from the exact prompt's SaveVideo result. It checks the graph recorded in history and probes the file before marking a shot complete. `generate.py` resumes known prompt IDs and refuses to guess after an ambiguous submission. Inspect the private queue and job history before retrying. A take with changed inputs needs a new directory.
 
-The seven worker tests check crop geometry, periodic smoothing, rejection of unstable tracking, colour and seam handling, and the pause envelope. The queue order is Blair standing, Mei standing, Blair close, Mei close. The server releases H3 weights before loading the MuseTalk UNet. The comparison uses the actual v1.5 SD-VAE, Whisper, positional encoding, face parser and jaw compositing code. This pilot uses DWPose ONNX with a fixed second crop and periodic smoothing. It differs from the default production MMPose box. It also differs from the shipping phone renderer, which uses a distilled student and TAESD. Each avatar is packaged with the existing iOS exporter for later testing. This is an offline evaluation only.
+The worker tests check crop geometry, periodic smoothing, rejection of unstable tracking, colour and seam handling, and the pause envelope. The queue order is Blair standing, Mei standing, Blair close, Mei close. The server releases H3 weights before loading the MuseTalk UNet. The comparison uses the actual v1.5 SD-VAE, Whisper, positional encoding, face parser and jaw compositing code. This pilot uses DWPose ONNX with a fixed second crop and periodic smoothing. It differs from the default production MMPose box. It also differs from the shipping phone renderer, which uses a distilled student and TAESD. Each avatar is packaged with the existing iOS exporter for later testing. This is an offline evaluation only.
+
+## Hand gesture clips
+
+A second trial on the same setup. Each woman has one picture with her hands out, `{who}.png`, and one prompt file per clip, `{who}-{idle,open-palm,both-hands,hand-on-chest}.txt`. Clips are 158 frames.
+
+```bash
+python3 stage_gestures.py "$H3" "$STILLS" "$PROMPTS" "$SPEECH" "$LINGUA/assets/fonts/Jakarta-SemiBold.ttf" "$STAGE"
+```
+
+On the worker, run the same two setup lines as above, then the takes, written as prompt:seed:steps. Start with one gesture at two step counts and look at the fingers before rendering the rest.
+
+```bash
+bash takes.sh "$DEADLINE" mei_open-palm:44:8 mei_open-palm:44:20
+bash speak.sh mei mei_idle_s44_n20 mei_open-palm_s44_n20 mei_both-hands_s44_n20 mei_hand-on-chest_s44_n20
+```
+
+On the Mac, fetch a finished take and make its contact sheet. `hands.jpg` shows 16 frames. The printed number compares the last frames with the opening pose; compare it with the idle clip's number.
+
+```bash
+python3 retrieve.py mei_open-palm_s44_n8 "$OUTPUT" --ssh "$GPU"
+python3 check_takes.py "$OUTPUT/mei_open-palm_s44_n8"
+python3 retrieve.py talk-mei "$OUTPUT" --ssh "$GPU" --files talk/mei.mp4 talk/mei.json
+```
 
 ## Evaluate pauses
 

@@ -6,6 +6,8 @@ import subprocess
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
+# Without these flags the 8-bit conversion rounds down and leaves a slight green tint.
+ROUND = "flags=bicubic+accurate_rnd+full_chroma_int"
 TAGS = ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709",
         "-color_trc", "iec61966-2-1"]
 
@@ -16,7 +18,7 @@ def sha(p):
 
 def decode(path, w, h):
     data = subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-i", str(path),
-                                    "-an", "-vf", "scale=in_color_matrix=bt709:out_range=pc",
+                                    "-an", "-vf", f"scale=in_color_matrix=bt709:out_range=pc:{ROUND}",
                                     "-f", "rawvideo", "-pix_fmt", "bgr24", "-"])
     return np.frombuffer(data, np.uint8).reshape((-1, h, w, 3))
 
@@ -30,7 +32,7 @@ def encode(path, frames, fps, speech=None):
         cmd += ["-i", str(speech), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "128k"]
     else:
         cmd += ["-an"]
-    cmd += ["-vf", "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p", *TAGS,
+    cmd += ["-vf", f"scale=in_range=pc:out_range=tv:out_color_matrix=bt709:{ROUND},format=yuv420p", *TAGS,
             "-c:v", "libx264", "-preset", "fast", "-threads", "5"]
     if speech:
         cmd += ["-crf", "15"]
@@ -54,9 +56,20 @@ def quantiles(frames):
                      for frame in frames])
 
 
-def stabilize(frames):
+def wall(frames):
+    """The still background on both sides of her head, above anything that moves."""
+    h, w = frames.shape[1:3]
+    return np.concatenate((frames[:, :h // 3, :w // 8], frames[:, :h // 3, -(w // 8):]), axis=2)
+
+
+def stabilize(frames, first=None, reference=None):
+    """Even out colour drift and close the loop.
+
+    first: picture both ends ease into, so several clips can follow one another.
+    reference: region to judge the drift from. Moving hands change the whole picture's colours.
+    """
     # Bound channel corrections. Keep genuine motion and local texture intact.
-    tables = quantiles(frames)
+    tables = quantiles(frames if reference is None else reference(frames))
     target = np.median(tables[8:-8], axis=0)
     # A one-code-value histogram fluctuation should not introduce a colour pulse.
     drift = target - tables
@@ -72,6 +85,8 @@ def stabilize(frames):
             out[i, :, :, c] = np.maximum.accumulate(lut)[frame[:, :, c]]
     # FL2VA sometimes holds almost identical frames at either edge while leaving
     # a small change between the two ends. Ease into the first decoded frame.
+    if first is not None:
+        out[0] = first
     for side, duration in ((1, 4), (-1, 8)):
         for i in range(1, duration):
             t = i / duration

@@ -32,22 +32,31 @@ overall_soundscape: Quiet room tone.
 non_diegetic_music: N/A"""
 
 
+def shot(job, key, seed, steps):
+    """Prompt, source picture and output name. A staged prompt file gets a folder per take."""
+    file = job / "prompts" / f"{key}.txt"
+    if not file.is_file():
+        return describe(key), job / "inputs" / f"{key}.png", key
+    picture = job / "inputs" / (key.split("_")[0] + ".png")
+    return file.read_text().strip(), picture, f"{key}_s{seed}_n{steps}"
+
+
 def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def graph_for(h3, key, filename, args):
-    g = h3.graph(filename, describe(key), args.frames, args.seed, f"companion/{key}")
-    config = SimpleNamespace(width=args.width, height=args.height, mode="fl2va", steps=8)
+def graph_for(h3, name, prompt, filename, args):
+    g = h3.graph(filename, prompt, args.frames, args.seed, f"companion/{name}")
+    config = SimpleNamespace(width=args.width, height=args.height, mode="fl2va", steps=args.steps)
     return h3.adapt_graph(g, config, filename, filename)
 
 
 def render(h3, key, job, comfy_input, args):
+    prompt, src, key = shot(job, key, args.seed, args.steps)
     out = job / key
     out.mkdir(exist_ok=True)
     done = out / "state.json"
     raw = out / "raw.mp4"
-    src = job / "inputs" / (key + ".png")
     anchor = out / "anchor.png"
     if not anchor.exists():
         size = f"{args.width}:{args.height}"
@@ -60,7 +69,7 @@ def render(h3, key, job, comfy_input, args):
         image.write_bytes(anchor.read_bytes())
     if sha(image) != sha(anchor):
         raise RuntimeError("Conditioning image mismatch")
-    graph = graph_for(h3, key, name, args)
+    graph = graph_for(h3, key, prompt, name, args)
     graph_file = out / "graph.json"
     if done.exists():
         state = json.loads(done.read_text())
@@ -105,7 +114,8 @@ def main():
     p.add_argument("--height", type=int, default=1248)
     p.add_argument("--frames", type=int, default=124)
     p.add_argument("--seed", type=int, default=44)
-    p.add_argument("--keys", nargs="+", choices=KEYS, default=KEYS)
+    p.add_argument("--steps", type=int, default=8)
+    p.add_argument("--keys", nargs="+", default=KEYS, help="A standing-trial shot, or the name of a file in job/prompts")
     p.add_argument("--deadline", type=float, required=True, help="UTC epoch seconds for GPU shutdown")
     args = p.parse_args()
     if args.width % 32 or args.height % 32 or args.frames % 17 != 5 or min(args.width, args.height, args.frames) < 32:
@@ -114,6 +124,9 @@ def main():
     sys.path.insert(0, str(root / "runtime-src/lib/h3"))
     import run_h3_lowvram as h3
     job = root / "job"
+    unknown = [k for k in args.keys if k not in KEYS and not (job / "prompts" / f"{k}.txt").is_file()]
+    if unknown:
+        p.error(f"No prompt for {unknown}")
     with (job / "generation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for key in args.keys:

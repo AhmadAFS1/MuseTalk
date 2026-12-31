@@ -54,14 +54,14 @@ def parser_model():
     return FaceParsing(left_cheek_width=90, right_cheek_width=90)
 
 
-def get_loop(folder):
+def get_loop(folder, first=None, reference=None):
     state = json.loads((folder / "state.json").read_text())
     if not state["complete"] or state["raw_sha256"] != sha(folder / "raw.mp4"):
         raise ValueError(f"Incomplete source {folder}")
     meta = json.loads((folder / "graph.json").read_text())["7"]["inputs"]
     w, h = meta["width"], meta["height"]
     raw = decode(folder / "raw.mp4", w, h)
-    clean = stabilize(raw)
+    clean = stabilize(raw, first, reference)
     path = folder / "idle.mp4"
     encode(path, clean, 24)
     images = decode(path, w, h)
@@ -111,9 +111,10 @@ def cache_avatar(folder, images, points, vae, parser):
     return tensor, boxes.tolist(), masks, regions
 
 
-def animate(images, cache, cond, network, vae, batch=4):
+def animate(images, cache, cond, network, vae, batch=4, indices=None):
     latents, boxes, masks, regions = cache
-    indices = [(n * 24 // 25) % len(images) for n in range(len(cond))]
+    if indices is None:
+        indices = [(n * 24 // 25) % len(images) for n in range(len(cond))]
     results = []
     step = torch.zeros(1, device="cuda", dtype=torch.long)
     for i in range(0, len(cond), batch):

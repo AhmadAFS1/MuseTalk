@@ -5,9 +5,10 @@ import unittest
 
 import numpy as np
 
+from gestures import close_pauses, fit, join
 from pauses import gate
 from track import geometry
-from video import colour_report, decode, encode, stabilize
+from video import colour_report, decode, encode, stabilize, wall
 
 
 class TrackingTests(unittest.TestCase):
@@ -74,6 +75,54 @@ class PackagingTests(unittest.TestCase):
             decoded = decode(target, 64, 64)
             self.assertEqual(output.shape, decoded.shape)
             self.assertTrue(np.array_equal(decoded[0], decoded[-1]))
+
+    def test_colours_survive_a_round_trip(self):
+        # Mei's wall and Blair's wall. Rounding down used to shift these toward green.
+        for colour in ([134, 150, 164], [105, 99, 88]):
+            frames = np.full((4, 64, 64, 3), colour, np.uint8)
+            with tempfile.TemporaryDirectory() as folder:
+                target = Path(folder) / "video.mp4"
+                encode(target, frames, 24)
+                shift = decode(target, 64, 64).astype(int) - frames
+            self.assertLessEqual(np.abs(shift.mean((0, 1, 2))).max(), 1)
+
+
+class GestureTests(unittest.TestCase):
+    def setUp(self):
+        # A bright hand crosses the lower half and is home again before the last frames.
+        self.frames = np.full((158, 96, 64, 3), 90, np.uint8)
+        for i in range(30, 120):
+            self.frames[i, 50:90, 10:50] = 200
+
+    def test_hands_do_not_shift_the_colours(self):
+        output = stabilize(self.frames, reference=wall)
+        np.testing.assert_array_equal(output, self.frames)
+
+    def test_clips_share_their_first_picture(self):
+        first = np.full((96, 64, 3), 93, np.uint8)
+        output = stabilize(self.frames, first, wall)
+        np.testing.assert_array_equal(output[0], first)
+        np.testing.assert_array_equal(output[-1], first)
+        np.testing.assert_array_equal(output[60], self.frames[60])
+
+    def test_join_shows_the_shared_picture_once(self):
+        clips = [np.array([0, 1, 2, 0]), np.array([0, 5, 6, 0]), np.array([0, 8, 0])]
+        self.assertEqual(join(clips).tolist(), [0, 1, 2, 0, 5, 6, 0, 8, 0])
+        self.assertEqual(join([c.tolist() for c in clips]), join(clips).tolist())
+
+    def test_sound_ends_with_the_last_picture(self):
+        pcm = np.zeros(10 * 640, np.float32)
+        pcm[:3 * 640] = .3
+        self.assertEqual(len(fit(pcm, 8)), 8 * 640)
+        self.assertEqual(len(fit(pcm, 12)), 10 * 640)
+        with self.assertRaises(ValueError):
+            fit(pcm, 2)
+
+    def test_silence_uses_the_closed_mouth(self):
+        images = np.zeros((3, 4, 4, 3), np.uint8)
+        spoken = [np.full((4, 4, 3), 100, np.uint8) for _ in range(3)]
+        result = close_pauses(spoken, images, [0, 1, 2], np.array([0, .5, 1]))
+        self.assertEqual([int(f.max()) for f in result], [0, 50, 100])
 
 
 if __name__ == "__main__":
