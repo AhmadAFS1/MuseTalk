@@ -194,10 +194,16 @@ webrtc_turn_required() {
   esac
 }
 
+stamp_stage() {
+  # Same contract as vast_bootstrap_locked.sh: stage=epoch lines for the control plane.
+  [[ -n "${MUSETALK_STARTUP_TIMINGS_FILE:-}" ]] || return 0
+  printf '%s=%s\n' "$1" "$(date +%s.%N | cut -c1-14)" >> "$MUSETALK_STARTUP_TIMINGS_FILE" 2>/dev/null || true
+}
+
 read_proc1_env() {
   local key="$1"
   if [[ -r /proc/1/environ ]]; then
-    tr '\0' '\n' < /proc/1/environ 2>/dev/null | awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}'
+    tr '\0' '\n' < /proc/1/environ 2>/dev/null | awk -F= -v key="$key" '!found && $1 == key {sub(/^[^=]*=/, ""); print; found=1}'
   fi
 }
 
@@ -376,6 +382,15 @@ run_setup_if_needed() {
   log "Using HF_MAX_WORKERS=$HF_MAX_WORKERS for setup/download flow"
   log "Running install ($mode): scripts/install_musetalk.sh ${install_args[*]}"
   bash "$INSTALLER" "${install_args[@]}"
+}
+
+close_bootstrap_dependency_ticket() {
+  # Only the pipe explicitly owned by vast_bootstrap_locked.sh. Close it even
+  # on reuse, when no ticket bytes were consumed, before spawning the API/TURN.
+  if [[ "${MUSETALK_BOOTSTRAP_TICKET_FD:-}" == 8 ]]; then
+    exec 8<&-
+    unset MUSETALK_BOOTSTRAP_TICKET_FD MUSETALK_DEPENDENCY_TICKET_FD
+  fi
 }
 
 # ── Post-setup validation (logged) ──────────────────────────────────────────
@@ -722,6 +737,21 @@ refresh_recipe_after_secrets() {
   ONSTART_RECIPE_SOURCE="$MT_ENV_RECIPE_SOURCE"
 }
 
+# Prints the bootstrap's verified background download of the bundle with this
+# sha256, waiting (bounded) while it is still in flight. Absent, failed or timed
+# out: returns 1 and the caller uses the normal URI.
+r5_prefetched_archive() {
+  local dir="${MUSETALK_R5_PREFETCH_DIR:-}" sha="$1" waited=0 limit="${MUSETALK_R5_PREFETCH_WAIT_SECONDS:-900}"
+  [[ -n "$dir" && -d "$dir" && "$sha" =~ ^[a-f0-9]{64}$ ]] || return 1
+  if [[ -e "$dir/$sha.pending" ]]; then
+    log "Waiting for the r5 bundle prefetch (up to ${limit}s)" >&2  # stdout is the caller's capture
+    while [[ -e "$dir/$sha.pending" ]] && (( waited < limit )); do sleep 2; waited=$(( waited + 2 )); done
+  fi
+  [[ -f "$dir/$sha.ok" && -f "$dir/$sha.tar.gz" ]] || return 1
+  log "r5 bundle prefetch ready (waited ${waited}s)" >&2
+  printf '%s\n' "$dir/$sha.tar.gz"
+}
+
 restore_r5_bundle() {
   # Sets R5_BUNDLE_ACTIVE=1 when a bundle's engines are on disk, verified and stamped for the resolver.
   # Candidates come from the bundle:<a>|<b> prerequisite of configs/recipes/r5.env, in order of preference
@@ -772,7 +802,10 @@ print(d.get("sha256", "")); print(d.get("s3_key", "")); print(d.get("sidecar_dir
     [[ -n "$sha" && -n "$s3_key" && -n "$sidecar" ]] || die "$descriptor lacks sha256/s3_key/sidecar_dir"
     # MUSETALK_R5_BUNDLE_URI replaces the first candidate's URI only (tests, mirrors); the sha256 stays pinned.
     uri=""
-    if (( tried == 0 )) && [[ -n "${MUSETALK_R5_BUNDLE_URI:-}" ]]; then
+    local prefetched=""
+    if prefetched="$(r5_prefetched_archive "$sha")"; then
+      uri="$prefetched"
+    elif (( tried == 0 )) && [[ -n "${MUSETALK_R5_BUNDLE_URI:-}" ]]; then
       uri="$MUSETALK_R5_BUNDLE_URI"
     elif [[ -n "${TRT_ARTIFACT_S3_BUCKET:-}" ]]; then
       uri="s3://${TRT_ARTIFACT_S3_BUCKET}/${s3_key}"
@@ -793,6 +826,7 @@ print(d.get("sha256", "")); print(d.get("s3_key", "")); print(d.get("sidecar_dir
         --stage-dir "$MUSETALK_TRT_ARTIFACT_STAGE_DIR" --skip-if-verified
     ); then
       R5_BUNDLE_ACTIVE=1
+      [[ -n "$prefetched" ]] && rm -f -- "$prefetched"  # Restored and stamped; free the 1 GB copy.
       log "✅ r5 engine bundle $name ready (stamp: $sidecar/.musetalk_trt_artifact_restored.json)"
       return 0
     fi
@@ -942,8 +976,13 @@ main() {
   log "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || echo 'N/A')"
   log "Disk free: $(df -h /workspace | tail -1 | awk '{print $4}')"
 
+  stamp_stage onstart_begin
   phase_start="$(date +%s)"
   run_setup_if_needed
+  close_bootstrap_dependency_ticket
+  # Never leave the bootstrap's prefetches gated once setup is over (no-op if open).
+  if [[ -n "${MUSETALK_DOWNLOAD_GATE:-}" ]]; then rm -f "$MUSETALK_DOWNLOAD_GATE"; fi
+  stamp_stage setup_done
   phase_elapsed="$(( $(date +%s) - phase_start ))"
   log "Bootstrap/setup phase finished in $(format_duration "$phase_elapsed")"
 
@@ -991,6 +1030,7 @@ main() {
     if [[ "$ONSTART_RECIPE" == "r5" ]]; then
       phase_start="$(date +%s)"
       restore_r5_bundle
+      stamp_stage r5_ready
       phase_elapsed="$(( $(date +%s) - phase_start ))"
       log "r5 engine bundle phase finished in $(format_duration "$phase_elapsed")"
     fi
@@ -1005,6 +1045,7 @@ main() {
     REPO_ROOT="$REPO_ROOT" \
     VENV_PATH="$VENV_PATH" \
     bash "$REPO_ROOT/scripts/vast_server_ctl.sh" start
+    stamp_stage server_healthy
     phase_elapsed="$(( $(date +%s) - phase_start ))"
     log "Server start-to-health-and-verify phase finished in $(format_duration "$phase_elapsed")"
   fi
@@ -1013,6 +1054,7 @@ main() {
   log "Overall on-start completed in $(format_duration "$total_elapsed")"
   log "Vast.ai MuseTalk on-start complete"
 
+  stamp_stage onstart_complete
   ONSTART_MARKER_PRINTED=1
   echo "========================================"
   echo "VAST_ONSTART COMPLETE: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"

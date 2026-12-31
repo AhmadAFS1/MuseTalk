@@ -14,6 +14,9 @@ DOWNLOAD_WAIT_FOR_NETWORK_INTERVAL_SECONDS="${DOWNLOAD_WAIT_FOR_NETWORK_INTERVAL
 DOWNLOAD_MUSETALK_V1_WEIGHTS="${DOWNLOAD_MUSETALK_V1_WEIGHTS:-1}"
 DOWNLOAD_MUSETALK_V15_WEIGHTS="${DOWNLOAD_MUSETALK_V15_WEIGHTS:-1}"
 DOWNLOAD_AVATAR_PREP_WEIGHTS="${DOWNLOAD_AVATAR_PREP_WEIGHTS:-1}"
+# LatentSync SyncNet (1.4 GB) is only used by training and offline quality metrics
+# (scripts/quality_ab_metrics.py), never by serving or avatar preparation; workers set 0.
+DOWNLOAD_SYNCNET_WEIGHTS="${DOWNLOAD_SYNCNET_WEIGHTS:-1}"
 # TAESD (fast-recipe VAE decoder, scripts/vae_fast_decoder.py loads <repo>/models/taesd first).
 # Pinned HF revision; bit-identical to the vendored fp16 copy after the loader's fp32->fp16 cast.
 DOWNLOAD_TAESD_WEIGHTS="${DOWNLOAD_TAESD_WEIGHTS:-1}"
@@ -27,6 +30,10 @@ KOKORO_REVISION="${KOKORO_REVISION:-f3ff3571791e39611d31c381e3a41a3af07b4987}"
 KOKORO_VOICES="${KOKORO_VOICES:-af_heart af_bella am_michael}"
 EN_CORE_WEB_SM_URL="${EN_CORE_WEB_SM_URL:-https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85}"
 DOWNLOAD_GROUPS_IN_PARALLEL="${DOWNLOAD_GROUPS_IN_PARALLEL:-1}"
+# Boot-time prefetch (vast_bootstrap_locked.sh): only the huggingface-cli groups, with the
+# image's interpreter, no helper pip installs and no final validation; the installer's
+# Phase 4 run afterwards fills face-parse/Kokoro and validates the whole set.
+DOWNLOAD_WEIGHTS_PREFETCH_ONLY="${DOWNLOAD_WEIGHTS_PREFETCH_ONLY:-0}"
 EXPECTED_FACE_PARSE_ITER_BYTES="${EXPECTED_FACE_PARSE_ITER_BYTES:-53289463}"
 EXPECTED_RESNET18_BYTES="${EXPECTED_RESNET18_BYTES:-46827520}"
 STEP_LOG_ROOT="${STEP_LOG_ROOT:-$REPO_ROOT/logs/setup}"
@@ -202,10 +209,11 @@ validate_required_files() {
   fi
 
   if env_flag_is_true "$DOWNLOAD_MUSETALK_V15_WEIGHTS"; then
-    required+=(
-      "$CHECKPOINTS_DIR/musetalkV15/musetalk.json"
-      "$CHECKPOINTS_DIR/musetalkV15/unet.pth"
-    )
+    required+=("$CHECKPOINTS_DIR/musetalkV15/musetalk.json")
+    # Strict r5 serving never loads the eager UNet (MUSETALK_SKIP_EAGER_UNET=1).
+    if [[ "${MUSETALK_SKIP_EAGER_UNET:-0}" != 1 ]]; then
+      required+=("$CHECKPOINTS_DIR/musetalkV15/unet.pth")
+    fi
   fi
 
   if env_flag_is_true "$DOWNLOAD_TAESD_WEIGHTS"; then
@@ -218,10 +226,12 @@ validate_required_files() {
   if env_flag_is_true "$DOWNLOAD_AVATAR_PREP_WEIGHTS"; then
     required+=(
       "$CHECKPOINTS_DIR/dwpose/dw-ll_ucoco_384.pth"
-      "$CHECKPOINTS_DIR/syncnet/latentsync_syncnet.pt"
       "$CHECKPOINTS_DIR/auxiliary/s3fd-619a316812.pth"
       "$CHECKPOINTS_DIR/face_detection/s3fd.pth"
     )
+    if env_flag_is_true "$DOWNLOAD_SYNCNET_WEIGHTS"; then
+      required+=("$CHECKPOINTS_DIR/syncnet/latentsync_syncnet.pt")
+    fi
   fi
 
   local missing=()
@@ -260,6 +270,13 @@ download_musetalk_v1_weights_step() {
 }
 
 download_musetalk_v15_weights_step() {
+  if [[ "${MUSETALK_SKIP_EAGER_UNET:-0}" == 1 ]]; then
+    # Strict r5 serving: the checked TensorRT engines replace the eager UNet, whose
+    # 3.4 GB checkpoint (~55% of a fresh worker's downloads) is never loaded.
+    log "MUSETALK_SKIP_EAGER_UNET=1: UNet config only (no unet.pth)"
+    hf_download TMElyralab/MuseTalk "$CHECKPOINTS_DIR" musetalkV15/musetalk.json
+    return
+  fi
   hf_download TMElyralab/MuseTalk "$CHECKPOINTS_DIR" \
     musetalkV15/musetalk.json \
     musetalkV15/unet.pth
@@ -331,6 +348,10 @@ else:
     print(f"kept existing {ref} -> {ref.read_text().strip()}")
 PY
   # misaki[en] loads en_core_web_sm; without it spaCy downloads an unpinned model at runtime.
+  # Prefetch mode runs on the image interpreter: never install into it (Phase 4 does this).
+  if env_flag_is_true "$DOWNLOAD_WEIGHTS_PREFETCH_ONLY"; then
+    return 0
+  fi
   if ! python -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("en_core_web_sm") else 1)' >/dev/null 2>&1; then
     log "Installing the pinned spaCy model en_core_web_sm 3.8.0"
     retry python -m pip install --disable-pip-version-check --no-deps "en_core_web_sm @ $EN_CORE_WEB_SM_URL" || return $?
@@ -343,6 +364,10 @@ download_dwpose_weights_step() {
 }
 
 download_syncnet_weights_step() {
+  if ! env_flag_is_true "$DOWNLOAD_SYNCNET_WEIGHTS"; then
+    log "Skipping SyncNet weights (DOWNLOAD_SYNCNET_WEIGHTS=0; offline quality tooling only)"
+    return 0
+  fi
   hf_download ByteDance/LatentSync "$CHECKPOINTS_DIR/syncnet" \
     latentsync_syncnet.pt
 }
@@ -509,10 +534,27 @@ download_face_parse_support_weights_group() {
 
 phase_prepare_weight_downloads() {
   run_step "Wait for outbound HTTPS to become ready" wait_for_hf_endpoint_step
+  if env_flag_is_true "$DOWNLOAD_WEIGHTS_PREFETCH_ONLY"; then
+    log "Prefetch mode: no helper installs into this interpreter"
+    return 0
+  fi
   run_step "Install download helper utilities" install_download_helpers_step
 }
 
 phase_download_weight_groups_parallel() {
+  if env_flag_is_true "$DOWNLOAD_WEIGHTS_PREFETCH_ONLY"; then
+    local -a prefetch=(
+      "Download MuseTalk model weights::download_musetalk_weights_group"
+      "Download base runtime model weights::download_base_runtime_weights_group"
+      "Download avatar-preparation model weights::download_avatar_prep_weights_group"
+      "Download Kokoro TTS cache (optional)::download_kokoro_group")
+    # The face-parse checkpoint needs gdown (pinned into the prefetch tools dir).
+    if command -v gdown >/dev/null 2>&1; then
+      prefetch+=("Download face parsing support weights::download_face_parse_support_weights_group")
+    fi
+    run_parallel_steps "${prefetch[@]}"
+    return
+  fi
   run_parallel_steps \
     "Download MuseTalk model weights::download_musetalk_weights_group" \
     "Download base runtime model weights::download_base_runtime_weights_group" \
@@ -609,7 +651,15 @@ run_phase \
   "Prepare weight download environment" \
   "Wait for outbound connectivity and install helper tooling used by the model download path." \
   phase_prepare_weight_downloads
-if env_flag_is_true "$DOWNLOAD_GROUPS_IN_PARALLEL"; then
+if env_flag_is_true "$DOWNLOAD_WEIGHTS_PREFETCH_ONLY"; then
+  run_phase \
+    "Phase 2" \
+    "Prefetch Hugging Face weight groups" \
+    "Boot-time prefetch of the huggingface-cli groups; the installer validates the full set later." \
+    phase_download_weight_groups_parallel
+  log "Weight prefetch finished (validation deferred to the installer)"
+  exit 0
+elif env_flag_is_true "$DOWNLOAD_GROUPS_IN_PARALLEL"; then
   run_phase \
     "Phase 2" \
     "Download model weight groups in parallel" \

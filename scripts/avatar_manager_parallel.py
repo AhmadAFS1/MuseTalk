@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import threading
@@ -5,6 +6,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 import uuid
 import numpy as np
 import torch
@@ -12,7 +14,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from musetalk.utils.face_parsing import FaceParsing
-from musetalk.utils.utils import load_all_model
+from musetalk.utils.utils import load_all_model, VAE, PositionalEncoding
 from musetalk.utils.audio_processor import AudioProcessor
 from transformers import WhisperModel
 from scripts.api_avatar import APIAvatar  # ✅ Use new API-friendly class
@@ -20,6 +22,31 @@ from scripts.concurrent_gpu_manager import GPUMemoryManager
 from scripts.avatar_cache import AvatarCache
 from scripts.avatar_s3_store import AvatarS3Store
 from scripts.trt_runtime import load_unet_trt_backend, load_vae_trt_decoder
+
+
+def _process_age_seconds():
+    """Seconds since this process started (Linux /proc), or None."""
+    try:
+        start_ticks = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        return uptime - start_ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+class _StartupClock:
+    """Prints one line per startup step: its duration and the process age, so a
+    fresh worker's log shows where server start-to-health time goes."""
+
+    def __init__(self):
+        self.last = time.monotonic()
+
+    def __call__(self, label):
+        now = time.monotonic()
+        age = _process_age_seconds()
+        suffix = f" (process +{age:.1f}s)" if age is not None else ""
+        print(f"⏱️  startup {label}: {now - self.last:.1f}s{suffix}", flush=True)
+        self.last = now
 
 
 class ParallelAvatarManager:
@@ -146,13 +173,33 @@ class ParallelAvatarManager:
     def _init_models(self):
         """Load models once"""
         print("🔧 Loading models...")
-        
-        self.vae, self.unet, self.pe = load_all_model(
-            unet_model_path=self.args.unet_model_path,
-            vae_type=self.args.vae_type,
-            unet_config=self.args.unet_config,
-            device=self.device
-        )
+        mark = self._startup_mark = _StartupClock()
+        mark("imports")
+
+        self.skip_eager_unet = self._skip_eager_unet_requested()
+        if self.skip_eager_unet:
+            # Strict r5 serving only: the checked TensorRT stagewise engines replace the
+            # eager UNet immediately and fallback is forbidden, so its 3.4 GB checkpoint
+            # is neither downloaded nor loaded. The SD-VAE (avatar preparation) stays.
+            # Ported from musetalk-r5-execution (default-off there).
+            with open(self.args.unet_config, "r") as handle:
+                config = json.load(handle)
+            if not isinstance(config, dict) or any(
+                type(config.get(key)) is not int or config[key] != value
+                for key, value in (("in_channels", 8), ("out_channels", 4), ("cross_attention_dim", 384))
+            ):
+                raise RuntimeError("Skipping the eager UNet requires the canonical MuseTalk UNet interface")
+            self.vae = VAE(model_path=os.path.join("models", self.args.vae_type))
+            self.pe = PositionalEncoding(d_model=384)
+            self.unet = SimpleNamespace(model=None, pe=PositionalEncoding(d_model=384), device=self.device)
+        else:
+            self.vae, self.unet, self.pe = load_all_model(
+                unet_model_path=self.args.unet_model_path,
+                vae_type=self.args.vae_type,
+                unet_config=self.args.unet_config,
+                device=self.device
+            )
+        mark("load_all_model" + (" (eager UNet skipped)" if self.skip_eager_unet else ""))
 
         if torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -165,11 +212,15 @@ class ParallelAvatarManager:
         self.pe.requires_grad_(False)
         self.vae.vae = self.vae.vae.half().to(self.device).eval()
         self.vae.vae.requires_grad_(False)
-        self.unet.model = self.unet.model.half().to(self.device).eval()
-        self.unet.model.requires_grad_(False)
-        self.eager_unet_model = self.unet.model
+        if self.skip_eager_unet:
+            self.eager_unet_model = None
+            self.unet_dtype = torch.float16
+        else:
+            self.unet.model = self.unet.model.half().to(self.device).eval()
+            self.unet.model.requires_grad_(False)
+            self.eager_unet_model = self.unet.model
+            self.unet_dtype = self.unet.model.dtype
         self.eager_vae_model = self.vae.vae
-        self.unet_dtype = self.unet.model.dtype
         self.vae_dtype = self.vae.vae.dtype
         self.unet_in_channels = int(
             getattr(
@@ -180,6 +231,7 @@ class ParallelAvatarManager:
         )
         self.unet.model_dtype = self.unet_dtype
         self.vae.runtime_dtype = self.vae_dtype
+        mark("eager models to GPU fp16")
         self.vae_backend = load_vae_trt_decoder(
             device=self.device,
             scaling_factor=self.vae.scaling_factor,
@@ -192,11 +244,13 @@ class ParallelAvatarManager:
         else:
             print("ℹ️  VAE decode backend: PyTorch")
         
+        mark("VAE decode backend")
         self.audio_processor = AudioProcessor(feature_extractor_path=self.args.whisper_dir)
         weight_dtype = self.unet_dtype
         self.whisper = WhisperModel.from_pretrained(self.args.whisper_dir)
         self.whisper = self.whisper.to(device=self.device, dtype=weight_dtype).eval()
         self.whisper.requires_grad_(False)
+        mark("whisper")
         
         if self.args.version == "v15":
             self.fp = FaceParsing(
@@ -208,11 +262,45 @@ class ParallelAvatarManager:
         
         self.timesteps = torch.tensor([0], device=self.device)
         
+        mark("face parsing")
         print("✅ Models loaded!")
         
         self._activate_unet_backend()
+        mark("UNet backend")
         self.compile_models()
+        mark("compile")
         self._warm_runtime_paths()
+
+    def _skip_eager_unet_requested(self):
+        """MUSETALK_SKIP_EAGER_UNET=1 is honoured only for strict, checked r5 stagewise
+        serving on CUDA (fallback forbidden, engine SHA and exact probe verification on);
+        anything else is a configuration error, never a silent eager fallback.
+        Unset (auto, e.g. a manual restart without the boot environment): skip only when
+        the checkpoint is absent (the worker was installed without it) and the strict
+        conditions hold; otherwise load the eager UNet exactly as before."""
+        value = os.getenv("MUSETALK_SKIP_EAGER_UNET", "").strip()
+        if value not in {"", "0", "1"}:
+            raise RuntimeError("MUSETALK_SKIP_EAGER_UNET must be exactly 0 or 1")
+        if value == "0":
+            return False
+        if value == "" and Path(self.args.unet_model_path).is_file():
+            return False
+        required = {  # name: (effective value required, default when unset)
+            "MUSETALK_UNET_BACKEND": ("trt_stagewise", ""),
+            "MUSETALK_TRT_FALLBACK": ("0", ""),
+            "MUSETALK_UNET_STAGEWISE_VERIFY_SHA": ("1", "1"),
+            "MUSETALK_UNET_STAGEWISE_PROBE_CHECK": ("1", "1"),
+            "MUSETALK_UNET_STAGEWISE_PROBE_TOL": ("0", "0"),
+        }
+        wrong = [key for key, (expected, default) in required.items() if os.getenv(key, default).strip() != expected]
+        if self.device.type != "cuda" or wrong:
+            if value == "":
+                return False  # Auto: not strict r5, so the (missing) checkpoint load fails as before.
+            raise RuntimeError("Skipping the eager UNet requires CUDA and strict checked stagewise r5 "
+                               "(fallback forbidden); unmet: " + ", ".join(wrong or ["cuda"]))
+        if value == "":
+            print("ℹ️  Eager UNet checkpoint absent and strict r5 stagewise active: serving without it")
+        return True
 
     @staticmethod
     def _env_enabled(name, default="1"):
@@ -333,9 +421,18 @@ class ParallelAvatarManager:
     def _activate_unet_backend(self):
         self.unet_backend = load_unet_trt_backend(device=self.device)
         if self.unet_backend is None:
+            if getattr(self, "skip_eager_unet", False):
+                raise RuntimeError("Eager UNet skipped but no TensorRT UNet backend loaded")
             print("ℹ️  UNet backend: PyTorch")
             return
 
+        if getattr(self, "skip_eager_unet", False) and (
+            getattr(self.unet_backend, "name", None) != "tensorrt_unet_stagewise"
+            or getattr(self.unet_backend, "variant", None) != "srccache"
+            or getattr(self.unet_backend, "batch", None) != 16
+            or getattr(self.unet_backend, "dtype", None) != torch.float16
+        ):
+            raise RuntimeError("Eager UNet skipped but the checked FP16 srccache bs16 stagewise backend did not load")
         self.unet.model = self.unet_backend
         self.unet_backend_name = getattr(self.unet_backend, "name", "tensorrt_unet")
         self.unet_compiled = False
@@ -455,6 +552,38 @@ class ParallelAvatarManager:
             print("✅ Audio + Whisper warmup complete")
         except Exception as exc:
             print(f"⚠️  Audio + Whisper warmup failed: {exc}")
+        mark = getattr(self, "_startup_mark", None) or (lambda label: None)
+        mark("audio + Whisper warmup")
+        self._warm_uploaded_audio_path()
+        mark("uploaded-audio warmup")
+
+    def _warm_uploaded_audio_path(self):
+        """Run the exact per-request audio path (file decode + resample, Whisper
+        chunking) once at startup. On a fresh RTX 3090 worker the first request
+        otherwise spent ~24.5 s in "Audio processing" (one-time JIT/kernel setup)
+        versus ~1 s afterwards."""
+        if os.getenv("MUSETALK_WARM_UPLOADED_AUDIO", "1").strip().lower() not in {"1", "true", "yes", "on"}:
+            return
+        try:
+            import tempfile
+            import soundfile as sf
+
+            started = time.time()
+            for rate in (24000, 44100):  # Common TTS / upload sample rates.
+                with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
+                    tone = (0.1 * np.sin(2 * np.pi * 220 * np.arange(rate) / rate)).astype(np.float32)
+                    sf.write(tmp.name, tone, rate)
+                    features, length = self.audio_processor.get_audio_feature(tmp.name, weight_dtype=self.unet_dtype)
+                    with torch.no_grad():
+                        _ = self.audio_processor.get_whisper_chunk(
+                            features, self.device, self.unet_dtype, self.whisper, length, fps=25,
+                            audio_padding_length_left=2, audio_padding_length_right=2,
+                        )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            print(f"✅ Uploaded-audio path warmup complete ({time.time() - started:.1f}s)")
+        except Exception as exc:
+            print(f"⚠️  Uploaded-audio path warmup failed: {exc}")
     
     def _get_or_load_avatar(self, avatar_id, batch_size):
         """Get avatar from cache or load from disk"""

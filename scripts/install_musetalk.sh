@@ -50,6 +50,9 @@ PIP_VERSION="${MUSETALK_PIP_VERSION:-26.2.1}"
 PYTORCH_INDEX_BASE="${MUSETALK_PYTORCH_INDEX_BASE:-https://download.pytorch.org/whl}"
 NVIDIA_INDEX_URL="${MUSETALK_NVIDIA_INDEX_URL:-https://pypi.nvidia.com}"
 WHEELHOUSE="${MUSETALK_WHEELHOUSE:-}"
+DEPENDENCY_INSTALL_MODE="${MUSETALK_DEPENDENCY_INSTALL_MODE:-source-pip}"
+DEPENDENCY_CONTRACT="${MUSETALK_DEPENDENCY_CONTRACT:-}"
+DEPENDENCY_CACHE="${MUSETALK_DEPENDENCY_CACHE:-}"
 MIN_DISK_GB_FRESH="${MUSETALK_INSTALL_MIN_DISK_GB:-20}"
 MIN_DISK_GB_REPAIR="${MUSETALK_INSTALL_MIN_DISK_GB_REPAIR:-4}"
 SELFTEST_TIMEOUT_S="${MUSETALK_SELFTEST_TIMEOUT_S:-1200}"
@@ -87,7 +90,7 @@ Modes:
   --check-imports         with --check: also run the CPU import smoke (imports torch; CUDA hidden)
   --report FILE           with --check: write the JSON report to FILE
   --json                  with --check: print the JSON report to stdout
-  --plan                  print the resolved plan (matrix, groups, pip command) and exit; no changes
+  --plan                  print the resolved plan (matrix, groups, pip commands) and exit; no changes
 
 Options:
   --venv PATH             server venv (default: \$WORKSPACE/.venvs/musetalk_trt_stagewise)
@@ -120,6 +123,17 @@ Environment: PIP_CACHE_DIR (respected), MUSETALK_WHEELHOUSE (extra --find-links 
   MUSETALK_PYTORCH_INDEX_BASE, MUSETALK_NVIDIA_INDEX_URL, MUSETALK_PIP_VERSION ($PIP_VERSION),
   MUSETALK_INSTALL_MIN_DISK_GB ($MIN_DISK_GB_FRESH, fresh venv), HF_MAX_WORKERS, HF_XET_HIGH_PERFORMANCE.
   PYTORCH_INDEX_URL from the base image is deliberately ignored (the matrix picks the index).
+  MUSETALK_DEPENDENCY_INSTALL_MODE=source-pip (default) | locked-wheelhouse-pip |
+    locked-wheelhouse-uv (experimental opt-in, cu121 only; --clean only if venv absent).
+  Locked modes require MUSETALK_DEPENDENCY_CONTRACT and MUSETALK_DEPENDENCY_CACHE;
+    private read tickets are JSON on stdin (or MUSETALK_DEPENDENCY_TICKET_FD).
+    MUSETALK_DEPENDENCY_RANGE_STREAMS=0 (default, off) | 2 | 4 fetches public wheels >= 64 MiB
+    as parallel byte ranges; MUSETALK_DEPENDENCY_MAX_CONNECTIONS=4 | 8 | 16 caps open connections
+    (default: MUSETALK_DEPENDENCY_WORKERS).
+    MUSETALK_DEPENDENCY_SEED_SITE=<base image site-packages> (default unset = off) copies
+    contract-indexed artifacts whose every wheel file is hash-identical there instead of
+    downloading them (MUSETALK_DEPENDENCY_SEED_BYTECODE=1 also copies their unverified pycs).
+    No silent source fallback. Existing foreign venvs are never adopted/overwritten.
 
 Examples:
   $SCRIPT_NAME                               # install or repair the default venv
@@ -209,7 +223,14 @@ done
 
 state_helper() {
   [[ -n "$HOST_PY" ]] || die "No python >= 3.8 found to run $STATE_HELPER (install python3.10 first)"
-  "$HOST_PY" -B "$STATE_HELPER" "$@"
+  if [[ "${1:-}" == check && "$DEPENDENCY_INSTALL_MODE" != source-pip ]]; then
+    [[ -f "$DEPENDENCY_CONTRACT" && -n "$DEPENDENCY_CACHE" ]] \
+      || die 2 "Locked read-only check requires reviewed dependency contract and cache"
+    "$HOST_PY" -B "$STATE_HELPER" "$@" \
+      --dependency-contract "$DEPENDENCY_CONTRACT" --dependency-cache "$DEPENDENCY_CACHE"
+  else
+    "$HOST_PY" -B "$STATE_HELPER" "$@"
+  fi
 }
 
 # apt is defined early: a bare image may need it before any python exists.
@@ -222,10 +243,20 @@ apt_packages_step() {
     add-apt-repository -y ppa:deadsnakes/ppa
     apt-get update -y
   fi
-  apt-get install -y \
-    python3.10 python3.10-venv python3.10-dev \
-    coturn ffmpeg git curl build-essential ca-certificates \
-    libgl1 libglib2.0-0 libsm6 libxext6 libxrender1
+  local -a packages=()
+  mapfile -t packages < <(grep -v -E '^\s*(#|$)' "$REPO_ROOT/scripts/lib/apt_packages.txt")
+  (( ${#packages[@]} > 0 )) || die "scripts/lib/apt_packages.txt lists no packages"
+  apt-get install -y "${packages[@]}"
+}
+
+wait_for_apt_prefetch() {
+  # vast_bootstrap_locked.sh may run apt in the background, overlapping downloads.
+  local dir="${MUSETALK_APT_PREFETCH_DIR:-}" waited=0 limit="${MUSETALK_APT_PREFETCH_WAIT_SECONDS:-900}"
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  while [[ -e "$dir/pending" ]] && (( waited < limit )); do sleep 2; waited=$(( waited + 2 )); done
+  [[ ! -e "$dir/pending" ]] || die "Background apt still running after ${limit}s"
+  [[ "$(cat "$dir/rc" 2>/dev/null)" == 0 ]] || die "Background apt failed (see $dir/apt.log)"
+  log "Background apt finished (waited ${waited}s)"
 }
 
 # ------------------------------------------------------------------------------- check mode
@@ -233,9 +264,14 @@ apt_packages_step() {
 # It imports the heavy stack in ONE CPU-only process (CUDA hidden) and writes a JSON summary with
 # versions, PyAV encoder availability (H.264 levers) and torch's compiled arch list.
 run_import_smoke() {
-  local out_json="$1" kokoro="$2" legacy="$3" avatar="$4"
+  # 5th argument 1: write bytecode (install time), so the server's first start does not
+  # compile the heavy stack (fresh c8-a: imports 8.6 s vs 4.5 s with .pyc present).
+  # The read-only --check path keeps -B.
+  local out_json="$1" kokoro="$2" legacy="$3" avatar="$4" bytecode="${5:-0}"
+  local -a pyflags=(-B)
+  if [[ "$bytecode" == 1 ]]; then pyflags=(); fi
   CUDA_VISIBLE_DEVICES="" PYTHONNOUSERSITE=1 SMOKE_KOKORO="$kokoro" SMOKE_LEGACY="$legacy" SMOKE_AVATAR="$avatar" \
-    "$VENV_PY" -B - "$out_json" <<'PY'
+    "$VENV_PY" ${pyflags[@]+"${pyflags[@]}"} - "$out_json" <<'PY'
 import ctypes, importlib, json, os, sys, time
 out = {"schema": "musetalk_import_smoke_v1", "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"), "modules": {}, "failed": [], "deferred": []}
@@ -406,14 +442,24 @@ resolve_plan() {
   [[ -f "$REQ_DIR/server.in" ]] || die "requirements/server.in missing under $REPO_ROOT"
   PYTORCH_INDEX="$PYTORCH_INDEX_BASE/$TARGET_MATRIX"
 
-  PIP_INSTALL_ARGS=(install --disable-pip-version-check -r "$REQ_DIR/server.in")
-  if flag_on "$KOKORO"; then PIP_INSTALL_ARGS+=(-r "$REQ_DIR/kokoro.in"); fi
-  if flag_on "$LEGACY_INT8"; then PIP_INSTALL_ARGS+=(-r "$REQ_DIR/legacy-int8.in"); fi
-  PIP_INSTALL_ARGS+=(-c "$CONSTRAINTS" --extra-index-url "$PYTORCH_INDEX" --extra-index-url "$NVIDIA_INDEX_URL")
-  if [[ -n "$WHEELHOUSE" && -d "$WHEELHOUSE" ]]; then
-    PIP_INSTALL_ARGS+=(--find-links "$WHEELHOUSE")
-  fi
+  resolve_package_commands
   SELFTEST_BUCKETS="${HLS_SCHEDULER_FIXED_BATCH_SIZES:-${MUSETALK_TAESD_WARMUP_BATCHES:-8}}"
+}
+
+resolve_package_commands() {
+  local -a common=(-c "$CONSTRAINTS" --extra-index-url "$PYTORCH_INDEX" --extra-index-url "$NVIDIA_INDEX_URL")
+  if [[ -n "$WHEELHOUSE" && -d "$WHEELHOUSE" ]]; then
+    common+=(--find-links "$WHEELHOUSE")
+  fi
+  # Separate pip calls make Kokoro's incremental install cost observable. Both use the
+  # same pins/indexes; leave dependency resolution enabled and reuse installed shared deps.
+  PIP_INSTALL_ARGS=(install --disable-pip-version-check -r "$REQ_DIR/server.in")
+  if flag_on "$LEGACY_INT8"; then PIP_INSTALL_ARGS+=(-r "$REQ_DIR/legacy-int8.in"); fi
+  PIP_INSTALL_ARGS+=("${common[@]}")
+  PIP_KOKORO_ARGS=()
+  if flag_on "$KOKORO"; then
+    PIP_KOKORO_ARGS=(install --disable-pip-version-check -r "$REQ_DIR/kokoro.in" "${common[@]}")
+  fi
 }
 
 print_plan() {
@@ -440,9 +486,17 @@ print_plan() {
   printf 'SELFTEST=%s\n' "$(( SELFTEST && GPU_VISIBLE ))"
   printf 'SELFTEST_BUCKETS=%s\n' "$SELFTEST_BUCKETS"
   printf 'STATE_FILE=%s\n' "$STATE_FILE"
+  printf 'DEPENDENCY_INSTALL_MODE=%s\n' "$DEPENDENCY_INSTALL_MODE"
   printf 'PIP_COMMAND=%s -m pip' "$VENV_PY"
   printf ' %q' "${PIP_INSTALL_ARGS[@]}"
   printf '\n'
+  if flag_on "$KOKORO"; then
+    printf 'PIP_KOKORO_COMMAND=%s -m pip' "$VENV_PY"
+    printf ' %q' "${PIP_KOKORO_ARGS[@]}"
+    printf '\n'
+  else
+    printf 'PIP_KOKORO_COMMAND=disabled\n'
+  fi
 }
 
 if [[ -z "$HOST_PY" ]]; then
@@ -557,6 +611,10 @@ PY
 }
 
 # ---- phase: preflight
+locked_clean_is_safe() {
+  (( CLEAN == 0 )) || [[ ! -e "$VENV_PATH" && ! -L "$VENV_PATH" ]]
+}
+
 preflight() {
   log "Repo root: $REPO_ROOT"
   log "Venv: $VENV_PATH (exists=$VENV_EXISTS${VENV_TORCH_TAG:+, torch tag $VENV_TORCH_TAG})"
@@ -564,6 +622,20 @@ preflight() {
   log "Matrix: $TARGET_MATRIX ($MATRIX_REASON)"
   log "Constraints: $CONSTRAINTS"
   log "Groups: kokoro=$KOKORO native_vp8=$NATIVE_VP8 avatar_prep=$AVATAR_PREP legacy_int8=$LEGACY_INT8 chin_tools=$CHIN_TOOLS"
+  case "$DEPENDENCY_INSTALL_MODE" in
+    source-pip) ;;
+    locked-wheelhouse-pip|locked-wheelhouse-uv)
+      [[ "$TARGET_MATRIX" == cu121 ]] && locked_clean_is_safe \
+        || die 2 "Locked mode requires cu121 and cannot --clean an existing venv; retain it for rollback"
+      ! flag_on "$LEGACY_INT8" || die 2 "Legacy INT8 retains the source-pip installer"
+      if flag_on "$AVATAR_PREP" && ! flag_on "$KOKORO"; then
+        die 2 "Avatar-prep without Kokoro needs a separately validated locked contract"
+      fi
+      [[ -f "$DEPENDENCY_CONTRACT" && -n "$DEPENDENCY_CACHE" ]] || die 2 "Locked mode requires reviewed dependency contract and dedicated cache"
+      log "Experimental dependency mode: $DEPENDENCY_INSTALL_MODE (no implicit fallback)"
+      ;;
+    *) die 2 "Unknown dependency installation mode: $DEPENDENCY_INSTALL_MODE" ;;
+  esac
   log "PIP_CACHE_DIR=${PIP_CACHE_DIR:-<pip default>}${WHEELHOUSE:+ wheelhouse=$WHEELHOUSE}"
   if [[ -n "${PYTORCH_INDEX_URL:-}" && "${PYTORCH_INDEX_URL%/}" != "$PYTORCH_INDEX" ]]; then
     warn "Ignoring PYTORCH_INDEX_URL from the environment (it points at another CUDA family); using $PYTORCH_INDEX"
@@ -603,6 +675,14 @@ phase_apt() {
     return 0
   fi
   command -v apt-get >/dev/null 2>&1 || { warn "apt-get not found; skipping system packages"; return 0; }
+  if [[ -n "${MUSETALK_APT_PREFETCH_DIR:-}" && -d "${MUSETALK_APT_PREFETCH_DIR}" ]]; then
+    if [[ "$DEPENDENCY_INSTALL_MODE" != source-pip ]]; then
+      log "apt runs in the background (bootstrap); the locked installer waits for it before creating the venv"
+      return 0
+    fi
+    wait_for_apt_prefetch
+    return 0
+  fi
   run_strict_step "Install system packages (apt)" apt_packages_step
 }
 
@@ -630,6 +710,11 @@ phase_venv() {
   "$PYTHON_BIN" -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 10) else 1)' \
     || die "$PYTHON_BIN is not CPython 3.10 (the pinned stack needs 3.10)"
   "$PYTHON_BIN" -c 'import ensurepip, venv' 2>/dev/null || die "$PYTHON_BIN lacks venv/ensurepip (apt install python3.10-venv)"
+  if [[ "$DEPENDENCY_INSTALL_MODE" != source-pip ]]; then
+    log "Locked dependency phase owns venv/bootstrap timing; do not bootstrap from indexes twice"
+    mkdir -p "$(dirname "$VENV_PATH")"
+    return 0
+  fi
   if (( CLEAN )) && [[ -e "$VENV_PATH" ]]; then
     run_strict_step "Remove existing venv (--clean)" remove_venv_step
   fi
@@ -651,6 +736,10 @@ phase_venv() {
 # ---- phase: python packages
 pip_install_groups_step() {
   "$VENV_PY" -m pip "${PIP_INSTALL_ARGS[@]}"
+}
+
+pip_install_kokoro_step() {
+  "$VENV_PY" -m pip "${PIP_KOKORO_ARGS[@]}"
 }
 
 avatar_prep_step() {
@@ -688,8 +777,35 @@ avatar_prep_step() {
 }
 
 phase_packages() {
-  log "pip:$(printf ' %q' "${PIP_INSTALL_ARGS[@]}")"
-  run_strict_step "Install server packages (server.in$(flag_on "$KOKORO" && echo ' + kokoro.in')$(flag_on "$LEGACY_INT8" && echo ' + legacy-int8.in'))" pip_install_groups_step
+  if [[ "$DEPENDENCY_INSTALL_MODE" != source-pip ]]; then
+    local group=server
+    flag_on "$KOKORO" && group=server+kokoro
+    flag_on "$AVATAR_PREP" && group=full
+    # Opt-in ranged downloads for large public wheels (0 = off, the default).
+    local -a transfer_args=(--range-streams "${MUSETALK_DEPENDENCY_RANGE_STREAMS:-0}")
+    if [[ -n "${MUSETALK_DEPENDENCY_MAX_CONNECTIONS:-}" ]]; then
+      transfer_args+=(--max-connections "$MUSETALK_DEPENDENCY_MAX_CONNECTIONS")
+    fi
+    # Opt-in base-image seeding (unset = off); needs a contract-pinned seed index.
+    if [[ -n "${MUSETALK_DEPENDENCY_SEED_SITE:-}" ]]; then
+      transfer_args+=(--seed-site "$MUSETALK_DEPENDENCY_SEED_SITE")
+    fi
+    run_strict_step "Locked dependency acquisition + packages ($DEPENDENCY_INSTALL_MODE, $group)" \
+      "$PYTHON_BIN" -B "$SCRIPT_DIR/install_locked_dependencies.py" \
+      --contract "$DEPENDENCY_CONTRACT" --repo-root "$REPO_ROOT" --venv "$VENV_PATH" \
+      --cache-root "$DEPENDENCY_CACHE" --mode "$DEPENDENCY_INSTALL_MODE" --group "$group" \
+      --workers "${MUSETALK_DEPENDENCY_WORKERS:-4}" --tickets-fd "${MUSETALK_DEPENDENCY_TICKET_FD:-0}" \
+      "${transfer_args[@]}"
+    return 0
+  fi
+  log "server pip:$(printf ' %q' "${PIP_INSTALL_ARGS[@]}")"
+  run_strict_step "Install server packages (server.in$(flag_on "$LEGACY_INT8" && echo ' + legacy-int8.in'))" pip_install_groups_step
+  if flag_on "$KOKORO"; then
+    log "Kokoro pip:$(printf ' %q' "${PIP_KOKORO_ARGS[@]}")"
+    run_strict_step "Install Kokoro packages (kokoro.in)" pip_install_kokoro_step
+  else
+    log "Skipping Kokoro packages (group disabled)"
+  fi
   if flag_on "$AVATAR_PREP"; then
     run_strict_step "Install avatar-prep stack (mmcv/mmdet/mmpose)" avatar_prep_step
   fi
@@ -707,11 +823,57 @@ download_weights_step() {
     bash "$REPO_ROOT/download_weights.sh"
 }
 
+wait_for_weight_prefetch() {
+  # vast_bootstrap_locked.sh may already be downloading the Hugging Face groups in the
+  # background; never run a second download into the same files concurrently.
+  local dir="${MUSETALK_WEIGHTS_PREFETCH_DIR:-}" waited=0 limit="${MUSETALK_WEIGHTS_PREFETCH_WAIT_SECONDS:-2400}"
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  while [[ -e "$dir/pending" ]] && (( waited < limit )); do sleep 5; waited=$(( waited + 5 )); done
+  if [[ -e "$dir/pending" ]]; then
+    die "Boot-time weight prefetch still running after ${limit}s; refusing a concurrent download"
+  fi
+  log "Boot-time weight prefetch finished rc=$(cat "$dir/rc" 2>/dev/null || echo '?') (waited ${waited}s); downloading only what is missing"
+}
+
+NUMBA_PREWARM_PID=""
+start_numba_prewarm() {
+  # librosa compiles ~10 numba kernels (cache=True, written to site-packages __pycache__)
+  # when librosa.core.audio / librosa.util are first imported: ~12 s on a fresh venv,
+  # previously paid inside the server's uploaded-audio warmup. Compile once, in the
+  # background, while weights/verify/r5 run. uv does not keep wheel mtimes, so the
+  # cache cannot be shipped prebuilt. Use import statements: librosa's lazy loader
+  # does not expose librosa.util.utils as an attribute (c5-a, 2026-10-18).
+  # MUSETALK_NUMBA_PREWARM=0 disables.
+  flag_on "${MUSETALK_NUMBA_PREWARM:-1}" || return 0
+  [[ -x "$VENV_PY" ]] || return 0
+  CUDA_VISIBLE_DEVICES="" PYTHONNOUSERSITE=1 "$VENV_PY" -c \
+    'import time; t = time.time(); import librosa.core.audio, librosa.util.utils; print("numba prewarm %.1fs" % (time.time() - t))' \
+    >"$WORK_DIR/numba_prewarm.log" 2>&1 8<&- 9<&- &
+  NUMBA_PREWARM_PID=$!
+  log "Started background numba prewarm (pid=$NUMBA_PREWARM_PID)"
+}
+
+wait_for_numba_prewarm() {
+  # Non-fatal: a failed or slow prewarm only means the server compiles on first use.
+  [[ -n "$NUMBA_PREWARM_PID" ]] || return 0
+  local waited=0 limit="${MUSETALK_NUMBA_PREWARM_WAIT_SECONDS:-120}"
+  while kill -0 "$NUMBA_PREWARM_PID" 2>/dev/null && (( waited < limit )); do sleep 1; waited=$(( waited + 1 )); done
+  if kill -0 "$NUMBA_PREWARM_PID" 2>/dev/null; then
+    log "Numba prewarm still running after ${limit}s; continuing without it"
+  elif wait "$NUMBA_PREWARM_PID"; then
+    log "Numba prewarm finished: $(tail -n 1 "$WORK_DIR/numba_prewarm.log" 2>/dev/null) (waited ${waited}s)"
+  else
+    log "Numba prewarm failed (non-fatal): $(tail -n 3 "$WORK_DIR/numba_prewarm.log" 2>/dev/null | tr '\n' ' ')"
+  fi
+  NUMBA_PREWARM_PID=""
+}
+
 phase_weights() {
   if (( SKIP_WEIGHTS )); then
     log "Skipping weight downloads (--skip-weights)"
     return 0
   fi
+  wait_for_weight_prefetch
   run_strict_step "Download weights (MuseTalk V1.5, SD-VAE, Whisper, face-parse, TAESD$(flag_on "$KOKORO" && echo ', Kokoro cache'))" download_weights_step
 }
 
@@ -780,19 +942,53 @@ phase_chin_tools() {
 }
 
 # ---- phase: smoke + self-test
+# The CPU import smoke needs only the venv (CUDA hidden), so it starts right after
+# Phase 3 and runs while Phase 4 waits for weights; Phase 7 collects its result.
+# MUSETALK_EARLY_SMOKE=0 runs it in Phase 7 as before.
+EARLY_SMOKE_PID=""
+INSTALL_BYTECODE="${MUSETALK_INSTALL_WRITE_BYTECODE:-1}"
+start_early_smoke() {
+  flag_on "${MUSETALK_EARLY_SMOKE:-1}" || return 0
+  [[ -x "$VENV_PY" ]] || return 0
+  rm -f "$WORK_DIR/smoke.json" "$WORK_DIR/smoke.rc"
+  ( rc=0; run_import_smoke "$WORK_DIR/smoke.json" "$KOKORO" "$LEGACY_INT8" "$AVATAR_PREP" "$INSTALL_BYTECODE" || rc=$?
+    echo "$rc" > "$WORK_DIR/smoke.rc" ) >"$WORK_DIR/smoke.log" 2>&1 8<&- 9<&- &
+  EARLY_SMOKE_PID=$!
+  log "Started the CPU import smoke in the background (pid=$EARLY_SMOKE_PID)"
+}
+
+collect_early_smoke() {
+  # Parent shell only: run_strict_step runs steps in a subshell, which cannot wait for this job.
+  [[ -n "$EARLY_SMOKE_PID" ]] || return 0
+  local started=$SECONDS
+  wait "$EARLY_SMOKE_PID" || true
+  EARLY_SMOKE_PID=""
+  log "Background CPU import smoke collected (waited $((SECONDS - started))s)"
+}
+
 smoke_step() {
-  run_import_smoke "$WORK_DIR/smoke.json" "$KOKORO" "$LEGACY_INT8" "$AVATAR_PREP"
+  if [[ -f "$WORK_DIR/smoke.rc" ]]; then
+    cat "$WORK_DIR/smoke.log"
+    return "$(cat "$WORK_DIR/smoke.rc")"
+  fi
+  run_import_smoke "$WORK_DIR/smoke.json" "$KOKORO" "$LEGACY_INT8" "$AVATAR_PREP" "$INSTALL_BYTECODE"
 }
 
 selftest_step() {
   local -a args=(--repo-root "$REPO_ROOT" --out "$SELFTEST_OUT" --buckets "$SELFTEST_BUCKETS")
   (( SELFTEST_UNET )) && args+=(--unet)
+  # r5 serves TAESD from its prebuilt TRT engine; the compiled-TAESD timing (~44 s on a
+  # 3090) only informs the fast recipe, and a skipped compile reads as "unknown" there.
+  [[ "${MUSETALK_SELFTEST_SKIP_COMPILE:-0}" == 1 ]] && args+=(--skip-compile)
   mkdir -p "$(dirname "$SELFTEST_OUT")"
   cd "$REPO_ROOT"
-  timeout "$SELFTEST_TIMEOUT_S" "$VENV_PY" -B "$REPO_ROOT/scripts/musetalk_selftest.py" "${args[@]}"
+  local -a pyflags=(-B)
+  if [[ "$INSTALL_BYTECODE" == 1 ]]; then pyflags=(); fi  # Prepays the server's torch/TensorRT bytecode.
+  timeout "$SELFTEST_TIMEOUT_S" "$VENV_PY" ${pyflags[@]+"${pyflags[@]}"} "$REPO_ROOT/scripts/musetalk_selftest.py" "${args[@]}"
 }
 
 phase_verify() {
+  collect_early_smoke
   run_strict_step "CPU import smoke (CUDA hidden)" smoke_step
   local deferred
   deferred="$("$HOST_PY" -c 'import json,sys; print(",".join(json.load(open(sys.argv[1])).get("deferred") or []))' "$WORK_DIR/smoke.json" 2>/dev/null || true)"
@@ -838,11 +1034,18 @@ resolve_plan
 run_install_phase "Phase 0" "Preflight" "Resolve matrix, groups and disk budget; refuse a matrix change without --clean." preflight
 run_install_phase "Phase 1" "System packages" "apt: python3.10(+venv,dev), ffmpeg, coturn, build tools, GL libs (root only)." phase_apt
 run_install_phase "Phase 2" "Venv" "Create the CPython 3.10 venv, or reuse it and repair in place." phase_venv
-run_install_phase "Phase 3" "Python packages" "One pip resolve of the selected requirements/*.in against constraints-$TARGET_MATRIX.txt." phase_packages
+run_install_phase "Phase 3" "Python packages" "Separate server and optional Kokoro pip steps against constraints-$TARGET_MATRIX.txt; avatar-prep timed separately." phase_packages
+wait_for_apt_prefetch  # Later phases need the system packages even when Phase 3 reused a venv.
+# The locked installer opens the bootstrap's download gate after acquisition; also
+# open it here for paths that never acquire (reused venv, pip mode).
+if [[ -n "${MUSETALK_DOWNLOAD_GATE:-}" ]]; then rm -f "$MUSETALK_DOWNLOAD_GATE"; fi
+start_numba_prewarm
+start_early_smoke
 run_install_phase "Phase 4" "Weights" "download_weights.sh (+ pinned TAESD, optional Kokoro cache)." phase_weights
 run_install_phase "Phase 5" "Native VP8" "Pinned native VP8 encoder files + CPU preflight (default encoder stays pyav)." phase_native_vp8
 run_install_phase "Phase 6" "Chin tools" "Optional dedicated MediaPipe venv for the offline chin tracker." phase_chin_tools
 run_install_phase "Phase 7" "Verify" "CPU import smoke with CUDA hidden; GPU self-test when a GPU is visible." phase_verify
+wait_for_numba_prewarm
 run_install_phase "Phase 8" "Stamp" "Write the install stamp, then re-run the read-only check." run_strict_step "Write $STATE_FILE" stamp_step
 run_install_phase "Phase 9" "Post-install check" "musetalk_install_state.py check with the resolved groups (must exit 0)." run_strict_step "Post-install --check" final_check_step
 log "MuseTalk install complete: venv=$VENV_PATH matrix=$TARGET_MATRIX stamp=$STATE_FILE"
