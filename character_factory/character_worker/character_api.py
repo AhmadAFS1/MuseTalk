@@ -34,12 +34,15 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import hashlib
 import json
 import mimetypes
 import os
 import re
 import signal
 import socket
+import ssl
+import tempfile
 import subprocess
 import sys
 import threading
@@ -47,7 +50,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -63,12 +66,37 @@ QC_PROFILES = sorted(k for k in json.loads((HERE / 'qc' / 'profiles.json').read_
 OPTION_TYPES = {'seed': int, 'max_attempts': int, 'qc_profile': str, 'smoke_render': bool, 'smoke_render_required': bool,
                 'release_local': bool, 'release_failed_attempts': bool, 'publish_records': bool, 'batch_size': int,
                 'generate_timeout_seconds': int, 'prepare_timeout_seconds': int, 'smoke_timeout_seconds': int,
-                'smoke_seconds': (int, float), 'fake_outcome': str, 'fake_seconds': (int, float)}
+                'smoke_seconds': (int, float), 'fake_outcome': str, 'fake_seconds': (int, float),
+                'device_release': dict, 'source_checkpoint': dict, 'submission_id': str, 'logical_job_id': str, 'release_schema': int, 'diagnostic_teacher_smoke': bool,
+                'deadline_epoch': (int, float)}
 ACCEPTED_PROMPT_FIELDS = ('label', 'age', 'gender', 'hair', 'tone', 'facial_hair')
 
 
 class BadRequest(ValueError):
     pass
+
+
+class SubmissionConflict(ValueError):
+    pass
+
+
+def submission_identity(request: dict):
+    external = (request.get('client') or {}).get('external_id')
+    submission = (request.get('options') or {}).get('submission_id')
+    if not external or not submission:
+        return None, None
+    value = json.loads(json.dumps(request))
+    # Callback credentials and renewable S3 authorization do not change the work.
+    value.pop('callback_token', None)
+    value.pop('callback_url', None)
+    portrait = value.get('portrait') or {}
+    if portrait.get('url'):
+        url = urlparse(portrait['url'])
+        query = [(k, v) for k, v in parse_qsl(url.query, keep_blank_values=True)
+                 if not k.lower().startswith('x-amz-') and k.lower() not in ('awsaccesskeyid', 'signature', 'expires')]
+        portrait['url'] = urlunparse(url._replace(query=urlencode(sorted(query)), fragment=''))
+    digest = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return [str(external), submission], digest
 
 
 def safe_character_id(raw: str | None, fallback: str | None) -> str:
@@ -138,13 +166,41 @@ def validate_request(body, allow_local_paths: bool = False, fake: bool = False) 
             raise BadRequest(f'option {key} must be an integer')
         if expected is str and not isinstance(value, str):
             raise BadRequest(f'option {key} must be a string')
+        if expected is dict and not isinstance(value, dict):
+            raise BadRequest(f'option {key} must be an object')
         if isinstance(expected, tuple) and not isinstance(value, expected):
             raise BadRequest(f'option {key} must be a number')
         clean[key] = value
+    if 'device_release' in clean:
+        release = clean['device_release']
+        if set(release) != {'character_id', 'job_id', 'release_id'} or any(
+                not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', v) or '..' in v
+                for v in release.values()):
+            raise BadRequest('device_release needs safe character_id, job_id and release_id strings')
+        if set(poses) != set(pipeline.POSES):
+            raise BadRequest('device_release requires all three poses')
+    if 'source_checkpoint' in clean:
+        ref = clean['source_checkpoint']
+        if ('device_release' not in clean or not isinstance(ref.get('bucket'), str)
+                or not isinstance(ref.get('key'), str) or not re.fullmatch(r'[0-9a-f]{64}', str(ref.get('sha256', '')))
+                or not isinstance(ref.get('bytes'), int) or isinstance(ref.get('bytes'), bool)
+                or not 0 < ref['bytes'] <= 4 * 1024 ** 2):
+            raise BadRequest('source_checkpoint requires a device release and bucket/key/sha256/bytes descriptor')
+    if 'submission_id' in clean and (not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', clean['submission_id'])
+                                    or not isinstance(body.get('external_id'), str) or not body['external_id']):
+        raise BadRequest('submission_id requires a safe token and external_id')
     if 'qc_profile' in clean and clean['qc_profile'] not in QC_PROFILES:
         raise BadRequest(f'qc_profile must be one of {QC_PROFILES}')
-    if 'max_attempts' in clean and not 1 <= clean['max_attempts'] <= 4:
-        raise BadRequest('max_attempts must be between 1 and 4')
+    if 'max_attempts' in clean and not 0 <= clean['max_attempts'] <= 2:
+        raise BadRequest('max_attempts must be between 0 and 2')
+    if clean.get('max_attempts') == 0 and 'source_checkpoint' not in clean:
+        raise BadRequest('zero H3 budget requires an accepted source checkpoint')
+    if 'logical_job_id' in clean and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', clean['logical_job_id']):
+        raise BadRequest('logical_job_id must be a safe identity')
+    if 'release_schema' in clean and clean['release_schema'] not in (1, 2):
+        raise BadRequest('release_schema must be 1 or 2')
+    if 'deadline_epoch' in clean and (not __import__('math').isfinite(clean['deadline_epoch']) or clean['deadline_epoch'] <= time.time()):
+        raise BadRequest('deadline_epoch must be a finite future Unix timestamp')
     if 'batch_size' in clean and not 1 <= clean['batch_size'] <= 32:
         raise BadRequest('batch_size must be between 1 and 32')
     if 'seed' in clean and not 0 <= clean['seed'] < 2 ** 63:
@@ -207,6 +263,13 @@ class JobManager:
     # -- public ------------------------------------------------------------------
     def submit(self, request: dict) -> tuple[dict, int]:
         with self.lock:
+            submission_key, submission_hash = submission_identity(request)
+            if submission_key:
+                for prior in self.jobs.values():
+                    if prior.data.get('submission_key') == submission_key:
+                        if prior.data.get('submission_hash') != submission_hash:
+                            raise SubmissionConflict('submission_id already identifies different character inputs')
+                        return prior.data, self.position(prior.id)
             if self.draining:
                 raise PermissionError('worker is draining')
             if len(self.queue) >= self.max_queue:
@@ -226,6 +289,8 @@ class JobManager:
             record = {'job_id': job_id, 'character_id': request['character_id'], 'status': 'queued', 'stage': 'queued',
                       'created_utc': pipeline.stamp(), 'updated_utc': pipeline.stamp(), 'request': persisted,
                       'progress': {}, 'result': None, 'error': None, 'api_version': API_VERSION}
+            if submission_key:
+                record.update(submission_key=submission_key, submission_hash=submission_hash)
             pipeline.write_json(job_dir / 'job.json', record)
             job = pipeline.Job(job_dir)
             self.jobs[job_id] = job
@@ -349,6 +414,7 @@ class JobManager:
         except (OSError, ValueError):
             pass
         return {'service': SERVICE, 'api_version': API_VERSION, 'status': 'failed' if boot.get('failed') else ('ready' if ready else 'booting'),
+                'capabilities': ['device_release/1', 'device_release/2', 'preprocessing_qc/1'],
                 'ready': ready, 'accepting': ready and not draining and queue_depth < self.max_queue, 'draining': draining,
                 'boot': boot, 'busy': current is not None, 'current_job': current, 'queue_depth': queue_depth,
                 'idle_seconds': 0 if current else round(time.time() - self.last_finished, 1), 'uptime_seconds': round(time.time() - self.started, 1),
@@ -496,6 +562,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(503, {'error': str(exc)})
                 except OverflowError as exc:
                     return self.send_json(429, {'error': str(exc)})
+                except SubmissionConflict as exc:
+                    return self.send_json(409, {'error': str(exc), 'code': 'submission_conflict'})
                 return self.send_json(202, {'job_id': record['job_id'], 'character_id': record['character_id'], 'status': record['status'],
                                             'position': position, 'warnings': warnings, 'poll': f"/characters/{record['job_id']}"})
             if len(parts) == 3 and parts[0] == 'characters' and parts[2] == 'cancel':
@@ -512,11 +580,70 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404, {'error': 'not found', 'path': path})
 
 
-def make_server(host: str, port: int, manager: JobManager, token_sources: list, allow_local_paths: bool, fake: bool) -> ThreadingHTTPServer:
+def tls_context_for(root: Path, env=None):
+    """Load per-rental control TLS without persisting a private key or logging PEMs."""
+    env = os.environ if env is None else env
+    cert_value = env.get('CHARACTER_WORKER_TLS_CERT_B64')
+    key_value = env.get('CHARACTER_WORKER_TLS_KEY_B64')
+    required = env.get('CHARACTER_WORKER_REQUIRE_TLS') == '1'
+    if not cert_value and not key_value:
+        if required: raise ValueError('protected control transport requires TLS certificate and key')
+        return None
+    if not cert_value or not key_value:
+        raise ValueError('TLS certificate and key must both be supplied')
+    if max(len(cert_value), len(key_value)) > 65536:
+        raise ValueError('TLS material is too large')
+    try:
+        cert, key = base64.b64decode(cert_value, validate=True), base64.b64decode(key_value, validate=True)
+    except Exception:
+        raise ValueError('TLS material is not valid base64') from None
+    folder = root / 'control-tls';folder.mkdir(mode=0o700,parents=True,exist_ok=True);folder.chmod(0o700)
+    def write_private(data, name):
+        fd, temporary = tempfile.mkstemp(prefix='.' + name, dir=folder)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'wb') as out: out.write(data)
+            target = folder / name;os.replace(temporary, target);return target
+        finally:
+            if os.path.exists(temporary):os.unlink(temporary)
+    cert_path = write_private(cert, 'server.crt')
+    key_path = write_private(key, 'server.key')
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(str(cert_path), str(key_path))
+    except Exception:
+        raise ValueError('TLS certificate/key could not be loaded') from None
+    finally:
+        key_path.unlink(missing_ok=True)
+        # Children need no control-plane private key. The parent startup also unsets it.
+        env.pop('CHARACTER_WORKER_TLS_KEY_B64', None)
+    return context
+
+
+class ControlHTTPServer(ThreadingHTTPServer):
+    tls_context = None
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], ssl.SSLError): return
+        super().handle_error(request, client_address)
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(30)
+        if self.tls_context is not None:
+            try:
+                # Handshake happens in the bounded request thread, never the accept loop.
+                connection = self.tls_context.wrap_socket(connection,server_side=True,do_handshake_on_connect=False)
+            except Exception:
+                connection.close();raise
+        return connection, address
+
+
+def make_server(host: str, port: int, manager: JobManager, token_sources: list, allow_local_paths: bool, fake: bool, tls_context=None) -> ThreadingHTTPServer:
     handler = type('BoundHandler', (Handler,), {'manager': manager, 'token_sources': token_sources,
                                                  'allow_local_paths': allow_local_paths, 'fake': fake})
-    ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((host, port), handler)
+    ControlHTTPServer.allow_reuse_address = True
+    server = ControlHTTPServer((host, port), handler)
+    server.tls_context = tls_context
     server.daemon_threads = True
     return server
 
@@ -540,6 +667,9 @@ def main() -> int:
     args = p.parse_args()
     runtime = pipeline.Runtime(workspace=args.workspace, root=args.root)
     runtime.root.mkdir(parents=True, exist_ok=True)
+    tls_context = tls_context_for(runtime.root)
+    if os.environ.get('CHARACTER_WORKER_REQUIRE_TLS') == '1' and not os.environ.get('CHARACTER_WORKER_TOKEN'):
+        raise ValueError('protected control API requires a per-rental bearer token')
     runner = pipeline.FakePipeline(args.fake_seconds).run_job if args.fake else pipeline.run_job
     if args.fake:
         os.environ.setdefault('CHARACTER_WORKER_READY_OVERRIDE', '1')
@@ -547,7 +677,7 @@ def main() -> int:
     sources = token_sources_for(runtime)
     if not any(s() for s in sources):
         sys.stderr.write('WARNING: no CHARACTER_WORKER_TOKEN configured; the API accepts unauthenticated requests\n')
-    server = make_server(args.host, args.port, manager, sources, args.allow_local_paths, args.fake)
+    server = make_server(args.host, args.port, manager, sources, args.allow_local_paths, args.fake, tls_context=tls_context)
     sys.stderr.write(f'[{pipeline.stamp()}] {SERVICE} listening on {args.host}:{args.port} root={runtime.root} fake={args.fake}\n')
 
     def stop(signum, _frame):

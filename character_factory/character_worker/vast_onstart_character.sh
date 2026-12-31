@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Vast.ai on-start for the character-creation worker (MiniMax H3 three-pose + MuseTalk caches).
 #
-# Runs from a MuseTalk checkout (the template's on-start clones it, then execs this file).
+# Runs from the pinned MuseTalk checkout, supervised by the image entrypoint in prebuilt mode.
 # Order: preflight -> start the worker API (reports the install phase on /health at once)
 #        -> install (MuseTalk + avatar prep, runtime secret, pinned H3 runtime) -> verify -> ready.
 # Every exit path prints exactly one CHARACTER_WORKER_ONSTART COMPLETE or FAILED marker and
@@ -117,21 +117,20 @@ GPU_DRIVER="$(echo "$GPU_LINE" | cut -d, -f3 | xargs)"; GPU_CAP="$(echo "$GPU_LI
 RAM_MIB="$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)"
 FREE_GIB="$(df -Pk "$WORKSPACE" | awk 'NR==2 {printf "%d", $4/1024/1024}')"
 log "GPU: $GPU_NAME ${GPU_VRAM} MiB, driver $GPU_DRIVER, compute $GPU_CAP; RAM ${RAM_MIB} MiB; free disk ${FREE_GIB} GiB"
-(( ${GPU_VRAM%.*} >= MIN_VRAM )) || die "GPU has ${GPU_VRAM} MiB; the H3 recipe needs >= ${MIN_VRAM} MiB"
-(( RAM_MIB >= MIN_RAM )) || die "host RAM ${RAM_MIB} MiB < ${MIN_RAM} MiB (H3 peaked at 27.6 GiB on the reference run)"
 dpkg --compare-versions "$GPU_DRIVER" ge "$MIN_DRIVER" || die "driver $GPU_DRIVER < $MIN_DRIVER (the pinned H3 stack is torch cu130)"
-if ! python3 -c "import sys; cap=float('$GPU_CAP'); sys.exit(0 if $CAP_MIN <= cap < $CAP_MAX else 1)"; then
-  if [[ "${CHARACTER_WORKER_ALLOW_UNTESTED_GPU:-0}" == 1 ]]; then
-    log "WARNING: compute capability $GPU_CAP is outside the tested range [$CAP_MIN, $CAP_MAX); continuing because CHARACTER_WORKER_ALLOW_UNTESTED_GPU=1"
-  else
-    die "compute capability $GPU_CAP is outside the tested range [$CAP_MIN, $CAP_MAX); set CHARACTER_WORKER_ALLOW_UNTESTED_GPU=1 to try anyway"
-  fi
-fi
+profile_args=(--lock "$LOCK_JSON" --gpu-name "$GPU_NAME" --compute-capability "$GPU_CAP" --vram-mib "$GPU_VRAM"
+              --output "$ROOT/hardware_profile.json")
+[[ "${CHARACTER_WORKER_ALLOW_UNTESTED_GPU:-0}" == 1 ]] && profile_args+=(--allow-untested)
+profile_result="$(python3 "$SCRIPT_DIR/host_requirements.py" "${profile_args[@]}" 2>&1)" || die "$profile_result"
+log "$profile_result"
 NEED_DISK="$MIN_DISK_FRESH"
 [[ -f "$ROOT/h3_install.stamp" && -x "$WORKSPACE/.venvs/musetalk_trt_stagewise/bin/python" ]] && NEED_DISK="$MIN_DISK_RESUME"
-(( FREE_GIB >= NEED_DISK )) || die "only ${FREE_GIB} GiB free on $WORKSPACE; need ${NEED_DISK} GiB (61 GB H3 weights + two venvs + working space)"
+(( FREE_GIB >= NEED_DISK )) || die "only ${FREE_GIB} GiB free on $WORKSPACE; need ${NEED_DISK} GiB (40.1 GB H3 character weights + working space)"
 
 # ---------------------------------------------------------------- worker API first
+if [[ "${CHARACTER_WORKER_REQUIRE_TLS:-0}" == 1 ]]; then
+  [[ -n "${CHARACTER_WORKER_TLS_CERT_B64:-}" && -n "${CHARACTER_WORKER_TLS_KEY_B64:-}" && -n "${CHARACTER_WORKER_TOKEN:-}" ]] || die "protected control requires per-rental TLS certificate/key and bearer token"
+fi
 CURRENT_PHASE=api
 write_status api 0 0 "starting the worker API on port $PORT"
 api_listening() { python3 - "$PORT" <<'PY'
@@ -153,11 +152,30 @@ else
   log "worker API up (pid $(cat "$ROOT/character_api.pid")); /health reports the install phase from now on"
 fi
 
+# API loaded its private key; no installer or generation child needs it.
+unset CHARACTER_WORKER_TLS_KEY_B64
+
 # ---------------------------------------------------------------- install
 CURRENT_PHASE=install
 write_status install 0 0 "installing MuseTalk (avatar prep), runtime secret and the pinned H3 runtime"
 phase_start=$(date +%s)
-CHARACTER_WORKER_STATUS_FILE="$STATUS_FILE" bash "$SCRIPT_DIR/install_character_worker.sh" || die "installer failed; see $ONSTART_LOG and $ROOT/logs/"
+rm -f "$ROOT/runtime_manifest_failure.json"
+if ! CHARACTER_WORKER_STATUS_FILE="$STATUS_FILE" bash "$SCRIPT_DIR/install_character_worker.sh"; then
+  detail="$(python3 - "$ROOT/runtime_manifest_failure.json" <<'PY'
+import json, re, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    data = {}
+code = data.get('code')
+if code in ('manifest_snapshot_failed', 'manifest_digest_mismatch', 'manifest_snapshot_mismatch'):
+    keys = data.get('keys', [])
+    if isinstance(keys, list) and all(isinstance(key, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', key) for key in keys):
+        print(code + (': ' + ', '.join(keys) if keys else ''))
+PY
+)"
+  die "installer failed${detail:+ ($detail)}; see $ONSTART_LOG and $ROOT/logs/"
+fi
 log "install phase finished in $(( $(date +%s) - phase_start ))s"
 
 # ---------------------------------------------------------------- verify
@@ -166,7 +184,12 @@ write_status verify 0 0 "verifying the pipeline preflight"
 problems="$(python3 "$SCRIPT_DIR/pipeline.py" --preflight 2>&1 || true)"
 if [[ -n "$problems" ]]; then die "pipeline preflight failed: $problems"; fi
 [[ "$(api_listening)" == yes ]] || die "worker API is no longer listening on :$PORT"
-curl -fsS --max-time 10 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 || log "WARNING: /health did not answer within 10 s (curl missing?)"
+health_url="http://127.0.0.1:$PORT/health"; health_tls=()
+if [[ -n "${CHARACTER_WORKER_TLS_CERT_B64:-}" || "${CHARACTER_WORKER_REQUIRE_TLS:-0}" == 1 ]]; then
+  health_url="https://127.0.0.1:$PORT/health"
+  health_tls=(--cacert "$ROOT/control-tls/server.crt")
+fi
+curl -fsS --max-time 10 "${health_tls[@]}" "$health_url" >/dev/null || die "local authenticated-transport /health verification failed"
 
 CURRENT_PHASE=ready
 write_status ready 1 0 "ready: POST /createCharacter on port $PORT"
@@ -175,6 +198,6 @@ MARKER_PRINTED=1
 trap - ERR EXIT
 echo "========================================"
 echo "CHARACTER_WORKER_ONSTART COMPLETE: $(date -u '+%Y-%m-%d %H:%M:%S UTC')  (elapsed $(elapsed))"
-echo "WORKER API: http://0.0.0.0:$PORT  (mapped port: ${VAST_TCP_PORT_8010:-unknown}, public ip: ${PUBLIC_IPADDR:-unknown})"
+echo "WORKER API: ${health_url%/health}  (mapped port: ${VAST_TCP_PORT_8010:-unknown}, public ip: ${PUBLIC_IPADDR:-unknown})"
 echo "LOG FILE: $ONSTART_LOG"
 echo "========================================"
