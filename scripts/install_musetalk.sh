@@ -119,6 +119,8 @@ Legacy aliases: --venv-path (= --venv), --python-bin (= --python), --full-stack 
 Environment: PIP_CACHE_DIR (respected), MUSETALK_WHEELHOUSE (extra --find-links dir),
   MUSETALK_PYTORCH_INDEX_BASE, MUSETALK_NVIDIA_INDEX_URL, MUSETALK_PIP_VERSION ($PIP_VERSION),
   MUSETALK_INSTALL_MIN_DISK_GB ($MIN_DISK_GB_FRESH, fresh venv), HF_MAX_WORKERS, HF_XET_HIGH_PERFORMANCE.
+  DOWNLOAD_SYNCNET_WEIGHTS=1 opts into the training-only checkpoint (default 0).
+  This does not install or validate a training environment; /avatars/prepare does not require it.
   PYTORCH_INDEX_URL from the base image is deliberately ignored (the matrix picks the index).
 
 Examples:
@@ -258,7 +260,7 @@ if os.environ.get("SMOKE_KOKORO") == "1":
 if os.environ.get("SMOKE_LEGACY") == "1":
     required += ["modelopt.torch.quantization"]
 if os.environ.get("SMOKE_AVATAR") == "1":
-    required += ["mmengine", "mmcv", "mmcv._ext", "mmdet", "mmpose"]
+    required += ["mmengine", "mmcv", "mmcv._ext", "mmcv.ops", "mmdet", "mmpose"]
 for name in required + gpu_stack:
     started = time.time()
     try:
@@ -684,7 +686,8 @@ avatar_prep_step() {
   fi
   "$VENV_PY" -m pip install --disable-pip-version-check --no-build-isolation chumpy -c "$CONSTRAINTS"
   "$VENV_PY" -m pip install --disable-pip-version-check mmengine mmdet mmpose "${common[@]}"
-  CUDA_VISIBLE_DEVICES="" "$VENV_PY" -B -c 'import mmengine, mmcv, mmcv._ext, mmdet, mmpose; print("avatar-prep imports OK", mmcv.__version__, mmdet.__version__, mmpose.__version__)'
+  "$VENV_PY" -B "$REPO_ROOT/scripts/patch_mmengine_compat.py"
+  CUDA_VISIBLE_DEVICES="" "$VENV_PY" -B -c 'import mmengine, mmcv, mmcv._ext, mmcv.ops, mmdet, mmpose; print("avatar-prep imports OK", mmcv.__version__, mmdet.__version__, mmpose.__version__)'
 }
 
 phase_packages() {
@@ -701,6 +704,7 @@ download_weights_step() {
   PATH="$VENV_PATH/bin:$PATH" \
   DOWNLOAD_MUSETALK_V1_WEIGHTS=0 \
   DOWNLOAD_AVATAR_PREP_WEIGHTS="$AVATAR_PREP" \
+  DOWNLOAD_SYNCNET_WEIGHTS="${DOWNLOAD_SYNCNET_WEIGHTS:-0}" \
   DOWNLOAD_TAESD_WEIGHTS=1 \
   DOWNLOAD_KOKORO_WEIGHTS="$KOKORO" \
   PIP_CONSTRAINT="$CONSTRAINTS" \
